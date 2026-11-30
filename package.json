@@ -1,0 +1,13 @@
+{
+  "name": "relay-reachability-test",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Checks which Ethiopian provider receipt hosts answer from this network.",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
