@@ -1,11 +1,12 @@
 {
   "name": "relay-reachability-test",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Checks which Ethiopian provider receipt hosts answer from this network.",
+  "description": "Checks which Ethiopian provider receipt hosts answer from this network, and prototypes Telebirr receipt verification.",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=20"

@@ -1,39 +1,73 @@
-# Relay reachability test
+# Relay test (v0.2)
 
-A tiny throwaway app. It tells you which provider receipt hosts answer from the network it runs on, and what public IP they see. Use it on AletCloud's free app plan before paying for a server.
+A throwaway app with two jobs:
 
-## Deploy (AletCloud app hosting)
+1. **Reachability:** which provider receipt hosts answer from this network, and what public IP they see.
+2. **Verification prototype:** fetch a Telebirr receipt, read it, compare it with what you expected, and stop the same receipt being used twice.
 
-1. Put `server.js` and `package.json` in a Git repository.
-2. Create an app from that repository on the free Solo plan.
-3. Set an environment variable `TEST_TOKEN` to a long random value. Without it, every check is disabled.
-4. The app listens on the `PORT` environment variable (default 3000) and starts with `npm start`. If AletCloud asks for a port or start command, use those. Check their "Deploy an app" docs for anything different.
-5. Open the app's URL, enter the token, and tap **Check all provider hosts**.
+Use it on AletCloud's free app plan before paying for a server. It is a test tool, not the production relay.
 
-To try it locally first: `TEST_TOKEN=abc123 node server.js`, then open http://localhost:3000.
+## Update an existing deployment (Termux)
 
-## What the results mean
+Download the five files, then:
 
-| Result | Meaning |
+```
+cd ~/relay-test
+cp -f ~/storage/downloads/server.js ~/storage/downloads/receipt.js ~/storage/downloads/receipt.test.js ~/storage/downloads/package.json ~/storage/downloads/README.md .
+git add .
+git commit -m "Add receipt verification prototype"
+git push
+```
+
+Then redeploy the app in AletCloud. `TEST_TOKEN` stays as it is.
+
+## Using the page
+
+Enter the token every time you reload. The page does not remember it.
+
+**Verify a Telebirr receipt**
+- Receipt number (or the full receipt link), expected amount in birr, and the expected receiver name. A phone or account is optional but helps.
+- Leave "Claim" unticked for a dry run. Tick it to mark the receipt as used when it is confirmed.
+- Use only receipts you are entitled to check, such as your own payments.
+
+**Inspect layout (values masked)**
+Fetches the receipt and shows the page's structure: labels as they are, every other value replaced (letters become `x` or `X`, digits become `#`). Send this output back to tune the parser. It contains no names, numbers or amounts.
+
+**Reset claims** clears the used-receipt list so you can retest the same receipt.
+
+## What a verification checks
+
+| Check | Passes when |
 | --- | --- |
-| `reachable: true`, any status (200, 301, 403, 404) | The host answered over HTTPS from this network. A root page returning 404 is normal. |
-| `timeout`, `ECONNRESET`, `ECONNREFUSED`, `EHOSTUNREACH` | Blocked, filtered or down. Repeat at other times of day before concluding it is blocked. |
-| `ENOTFOUND` | DNS failed from this network, or the host no longer exists. |
-| 403 or 4xx with a `preview` mentioning region or access | Likely an IP or geo block. The preview shows the first 160 characters of the error page, with digits masked. |
-| `egress_ip` | The address providers see. Run several times over a few days to see whether it stays the same. If it is `null`, the IP lookup service could not be reached. |
+| receipt_exists | The page shows the receipt number you asked for |
+| status_completed | The transaction status reads completed or success |
+| amount_match | The settled amount equals your amount (optional tolerance) |
+| receiver_match | The receiver name (and phone or account) match. A partial match gives `requires_review` |
+| unique_claim | This receipt has not already been claimed |
+| fresh, not_reversed | Not evaluated yet. The date format is unconfirmed |
 
-A reachable root page does not prove the receipt endpoints work. Use **Check one URL** with a real receipt link you are entitled to check. It reports status, content type and size only, never the page content.
+The verdict is `confirmed` only if every evaluated check passed. A page with no readable receipt fields is `not_confirmed` with `receipt.unreadable`, even if the provider answered 200. A provider error or timeout gives `status: failed` and no verdict.
+
+## Limits to know
+
+- **The parser was written without seeing the real page.** Labels come from open-source parsers. If `parse.fields_missing` is not empty, run Inspect layout and send the output.
+- **Claims are in memory.** They are lost when the app restarts or redeploys, and only a hash of the receipt number is kept. A real system needs a database with a unique constraint.
+- **Freshness is not checked yet.** Telebirr's date format (day-month or month-day) needs confirming first.
+- **Personal data:** responses never include payer details. Receiver names, receipt numbers and accounts are masked. The payment date is shown.
+- **Single provider:** only Telebirr verification exists. The other hosts are reachability checks only.
 
 ## Safety limits
 
-- HTTPS only, exact host allowlist, no credentials in URLs, port 443 only.
-- Redirects are not followed. The redirect target host is reported.
-- At most 30 outbound requests a minute, 10-second timeout, 64 KB read cap.
-- Response bodies are never returned. Error-page previews have digits masked.
-- Siinqee is excluded on purpose. Its links allow about five views in total, so a probe can use up a customer's link.
+- HTTPS only, exact host allowlist, no credentials in URLs, port 443 only. Receipt numbers must be 6 to 20 letters or digits.
+- Redirects are not followed.
+- At most 30 outbound requests a minute, with timeouts and read caps.
+- Siinqee is excluded on purpose. Its links allow about five views in total.
+- A token is required for everything except the page itself. With no `TEST_TOKEN` set, every check is disabled.
 
-## Before you start and when you finish
+## Tests
 
-- Read AletCloud's terms to confirm fetching third-party sites is allowed.
-- This is a test tool, not the production relay. Delete the app and rotate the token when you are done.
-- A free-app result is a hint, not proof. A server with its own public IP may behave differently.
+`npm test` runs 15 tests on **synthetic** receipts (invented names, guessed layouts). They prove the logic works, not that it matches Telebirr's real page.
+
+## When you finish
+
+Delete the AletCloud app, rotate or remove `TEST_TOKEN`, and run `gh auth logout` in Termux.
