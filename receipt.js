@@ -79,11 +79,17 @@ const LABELS = [
   ['service_fee', /service\s*fee/i],
   ['stamp_duty', /stamp\s*duty/i],
   ['total_paid_amount', /total\s*paid\s*amount/i],
-  ['amount_in_words', /amount\s*in\s*word/i],
+  ['amount_in_words', /(?:total\s*)?amount\s*in\s*words?/i],
   ['payment_mode', /payment\s*mode/i],
   ['payment_reason', /payment\s*reason/i],
   ['payment_channel', /payment\s*channel/i],
   ['bank_account_number', /bank\s*account\s*number/i],
+  ['payer_tin_no', /payer\s*tin\s*no/i],
+  ['payer_vat_reg_date', /የከፋይ.*vat\s*reg\.?\s*date/i],
+  ['payer_vat_reg_no', /የከፋይ.*vat\s*reg\.?\s*no/i],
+  ['issuer_tin_no', /^tin\s*no/i],
+  ['issuer_vat_reg_date', /^vat\s*reg\.?\s*date/i],
+  ['issuer_vat_reg_no', /^vat\s*reg\.?\s*no/i],
   ['other', /\bvat\b|\bdiscount\b|\btin\b/i],
 ];
 
@@ -92,6 +98,11 @@ function splitLabel(token) {
   for (const [key, re] of LABELS) {
     const m = token.match(re);
     if (!m) continue;
+    // A label starts the cell or follows the "/" between the Amharic and English text.
+    // This stops a value that merely contains label words (a name, a reason) being
+    // mistaken for a label.
+    const prefix = token.slice(0, m.index).trimEnd();
+    if (prefix && !prefix.endsWith('/')) continue;
     // A value counts as inline only when the label is followed by an explicit colon.
     const after = token.slice(m.index + m[0].length);
     const cm = after.match(/^[\s.]*:\s*(.*)$/);
@@ -123,21 +134,38 @@ export function parseTokens(tokens) {
       i++;
       continue;
     }
-    const need = labs.filter((l) => !l.inline).length;
+    const pending = labs.filter((l) => !l.inline);
     const vals = [];
     let k = j;
-    while (k < tokens.length && vals.length < need && !splitLabel(tokens[k])) {
+    while (k < tokens.length && vals.length < pending.length && !splitLabel(tokens[k])) {
       vals.push(tokens[k]);
       k++;
     }
-    let n = 0;
-    for (const l of labs) put(l.key, l.inline ? l.inline : vals[n++]);
+    for (const l of labs) if (l.inline) put(l.key, l.inline);
+    // The page leaves empty cells out entirely. With fewer values than labels, the
+    // values belong to the LAST labels in the run, so align them from the right.
+    const offset = pending.length - vals.length;
+    pending.forEach((l, n) => {
+      if (n >= offset) put(l.key, vals[n - offset]);
+    });
     i = k > j ? k : j;
   }
   return found;
 }
 
-// ---------- number and name helpers ----------
+// ---------- number, date and name helpers ----------
+// Telebirr prints day-month-year, 24-hour, in local time. Ethiopia is UTC+3 all year.
+export function parseReceiptDate(raw) {
+  const m = String(raw ?? '').match(/^(\d{1,2})-(\d{1,2})-(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})$/);
+  if (!m) return null;
+  const [d, mo, y, h, mi, sec] = m.slice(1).map(Number);
+  if (mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || sec > 59) return null;
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return null;
+  const p = (n) => String(n).padStart(2, '0');
+  return `${y}-${p(mo)}-${p(d)}T${p(h)}:${p(mi)}:${p(sec)}+03:00`;
+}
+
 export function parseAmountSantim(s) {
   if (s == null) return null;
   const m = String(s).replace(/\s/g, '').match(/-?\d[\d,]*(?:\.\d+)?/);
@@ -192,6 +220,15 @@ export function matchAccount(expected, actual) {
 // ---------- extraction: the product's core output ----------
 const REQUIRED_FIELDS = ['receipt_no', 'transaction_status', 'settled_amount', 'credited_party_name', 'payment_date'];
 
+function totalsConsistent(money) {
+  const settled = money('settled_amount');
+  const total = money('total_paid_amount');
+  if (settled == null || total == null) return null;
+  const sum =
+    settled + (money('service_fee') ?? 0) + (money('service_fee_vat') ?? 0) + (money('stamp_duty') ?? 0) - (money('discount_amount') ?? 0);
+  return Math.abs(sum - total) <= 1;
+}
+
 export function extractReceipt(html, no) {
   const tokens = htmlToTokens(html);
   const f = parseTokens(tokens);
@@ -225,6 +262,14 @@ export function extractReceipt(html, no) {
         name: f.payer_name ?? null,
         telebirr_no: f.payer_telebirr_no ?? null,
         account_type: f.payer_account_type ?? null,
+        tin_no: f.payer_tin_no ?? null,
+        vat_reg_no: f.payer_vat_reg_no ?? null,
+        vat_reg_date: f.payer_vat_reg_date ?? null,
+      },
+      issuer: {
+        tin_no: f.issuer_tin_no ?? null,
+        vat_reg_no: f.issuer_vat_reg_no ?? null,
+        vat_reg_date: f.issuer_vat_reg_date ?? null,
       },
       receiver: {
         name: f.credited_party_name ?? null,
@@ -236,19 +281,22 @@ export function extractReceipt(html, no) {
         reason: f.payment_reason ?? null,
         channel: f.payment_channel ?? null,
       },
+      occurred_at: parseReceiptDate(f.payment_date),
       occurred_at_raw: f.payment_date ?? null,
     },
     fields_raw: f,
     parse: {
       fields_found: REQUIRED_FIELDS.filter((k) => f[k] !== undefined),
       fields_missing: REQUIRED_FIELDS.filter((k) => f[k] === undefined),
+      // settled + fees + VAT + stamp duty - discount should equal the total paid.
+      totals_consistent: totalsConsistent(money),
     },
     tokens,
   };
 }
 
 // ---------- optional: compare an extracted receipt with an expectation ----------
-export function checkExpectations(x, expect) {
+export function checkExpectations(x, expect, now = Date.now()) {
   const r = x.receipt;
   const checks = [];
   const add = (name, result, reason, extra = {}) =>
@@ -282,7 +330,17 @@ export function checkExpectations(x, expect) {
     else if (parts.includes('review')) add('receiver_match', 'review', 'receiver.review');
     else add('receiver_match', 'passed');
   }
-  add('fresh', 'not_evaluated', 'date_format_unconfirmed');
+  if (expect.max_age_minutes > 0 && x.receipt_found) {
+    if (!r.occurred_at) add('fresh', 'failed', 'receipt.unreadable');
+    else {
+      const age = (now - Date.parse(r.occurred_at)) / 60000;
+      const ok = age >= -5 && age <= expect.max_age_minutes;
+      add('fresh', ok ? 'passed' : 'failed', ok ? null : 'receipt.too_old', {
+        max_age_minutes: expect.max_age_minutes,
+        age_minutes: Math.round(age),
+      });
+    }
+  } else add('fresh', 'not_evaluated', 'not_requested');
   add('not_reversed', 'not_evaluated');
   return checks;
 }

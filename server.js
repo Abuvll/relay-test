@@ -209,6 +209,7 @@ async function handleVerify(body) {
   const expect = {
     amount_santim: Math.round(amount * 100),
     tolerance_santim: Math.round(Math.max(0, Number(body.tolerance) || 0) * 100),
+    max_age_minutes: Number(body.max_age_minutes) > 0 ? Number(body.max_age_minutes) : undefined,
     receiver,
     account,
   };

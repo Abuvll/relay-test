@@ -1,7 +1,7 @@
 // Run with: npm test
-// SYNTHETIC fixtures: invented names and numbers, and layouts guessed from the field
-// names that open-source Telebirr parsers use. They are NOT copies of the real page.
-// Passing here proves the logic works, not that it matches Telebirr's actual HTML.
+// Fixtures use invented names and numbers. 'realistic' reproduces the real Telebirr page's
+// label text and ORDER (including the payer tax lines that have no value), taken from a
+// real run on 1 December 2026. The other two layouts are guesses kept as extra coverage.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -14,6 +14,7 @@ import {
   parseAmountSantim,
   matchName,
   matchAccount,
+  parseReceiptDate,
 } from './receipt.js';
 
 const NO = 'TESTRCPT01';
@@ -145,4 +146,105 @@ test('parser survives empty and odd input', () => {
   assert.deepEqual(parseTokens([]), {});
   assert.deepEqual(parseTokens(htmlToTokens('')), {});
   assert.doesNotThrow(() => extractReceipt('<<<>>>&#99999999999;&bogus;', NO));
+});
+
+// The real page's token sequence, one element per token, with invented values.
+// Note the three payer tax labels that have no value cell at all.
+const realisticTokens = (o = {}) => [
+  'telebirr receipt', 'Ethio telecom Share Company',
+  'TIN No.', '0000000000', 'VAT Reg. No.', '000000', 'VAT Reg. Date', '01/01/2003',
+  'P.O.Box', '1047 Addis Ababa, Ethiopia', 'Tel .', '251(0) 115 505 678',
+  'የቴሌብር ክፍያ መረጃ/telebirr Transaction information',
+  'የከፋይ ስም/Payer Name', 'Test Payer One',
+  'የከፋይ ቴሌብር ቁ./Payer telebirr no.', '2519****1111',
+  'የከፋይ አካውንት አይነት/Payer account type', 'Individual Customer',
+  'የከፋይ ቲን ቁ./ Payer TIN No',
+  'የከፋይ ተ.እ.ታ.ቁ./VAT Reg. No',
+  'የከፋይ ተ.እ.ታ.ቁ. ምዝገባ ቀን/VAT Reg. Date',
+  'የገንዘብ ተቀባይ ስም/Credited Party name', o.name ?? 'TEST RECEIVER NAME',
+  'የገንዘብ ተቀባይ ቴሌብር ቁ./Credited party account no', '2519****2222',
+  'የክፍያው ሁኔታ/transaction status', o.status ?? 'Completed',
+  'የክፍያ ዝርዝር/ Invoice details',
+  'የክፍያ ቁጥር/Invoice No.', 'የክፍያ ቀን/Payment date', 'የተከፈለው መጠን/Settled Amount',
+  o.no ?? NO, o.date ?? '27-01-2026 13:13:44', o.amount ?? '48 Birr',
+  'የማህተም ክፍያ/Stamp Duty', '0.0 Birr',
+  'ቅናሽ/Discount Amount', '0.0 Birr',
+  'የአገልግሎት ክፍያ/Service fee', '0.87 Birr',
+  'የአገልግሎት ክፍያ ተ.እ.ታ/Service fee VAT', '0.13 Birr',
+  'ጠቅላላ የተከፈለ/Total Paid Amount', o.total ?? '49 Birr',
+  'የገንዘቡ ልክ በፊደል/Total Amount in word', 'forty-nine birr and zero cent',
+  'የክፍያ ዘዴ/Payment Mode', 'telebirr',
+  'የክፍያ ምክንያት/Payment Reason', 'Send Money to Registered Customer',
+  'የክፍያ መንገድ/Payment channel', 'API/App',
+  'የደንበኛ መልዕክት/Customer Note', 'Scan the QR using telebirr SuperApp to verify the payment',
+  'ቴሌብርን ስለተጠቀሙ እናመሰግናለን/ Thank you for using telebirr', 'Download PDF',
+];
+const realistic = (o) => '<html><body>' + realisticTokens(o).map((t) => `<div>${t}</div>`).join('\n') + '</body></html>';
+
+test('realistic page: receiver name survives the empty payer tax cells', () => {
+  const x = extractReceipt(realistic(), NO);
+  assert.equal(x.receipt.receiver.name, 'TEST RECEIVER NAME');
+  assert.equal(x.receipt.receiver.account_no, '2519****2222');
+  assert.equal(x.receipt.payer.name, 'Test Payer One');
+  assert.equal(x.receipt.payer.account_type, 'Individual Customer');
+  assert.equal(x.receipt.payer.tin_no, null);
+  assert.equal(x.receipt.payer.vat_reg_no, null);
+  assert.equal(x.receipt.payer.vat_reg_date, null);
+  assert.deepEqual(x.parse.fields_missing, []);
+});
+
+test('realistic page: issuer lines are kept apart from payer lines', () => {
+  const x = extractReceipt(realistic(), NO);
+  assert.equal(x.receipt.issuer.tin_no, '0000000000');
+  assert.equal(x.receipt.issuer.vat_reg_no, '000000');
+  assert.equal(x.receipt.issuer.vat_reg_date, '01/01/2003');
+  assert.equal(x.fields_raw.other, undefined);
+});
+
+test('realistic page: invoice header row maps to the value row', () => {
+  const x = extractReceipt(realistic(), NO);
+  assert.equal(x.receipt.reference, NO);
+  assert.equal(x.receipt.occurred_at_raw, '27-01-2026 13:13:44');
+  assert.equal(x.receipt.occurred_at, '2026-01-27T13:13:44+03:00');
+  assert.equal(x.receipt.money.settled_amount, 4800);
+  assert.equal(x.receipt.money.service_fee, 87);
+  assert.equal(x.receipt.money.service_fee_vat, 13);
+  assert.equal(x.receipt.money.stamp_duty, 0);
+  assert.equal(x.receipt.money.discount_amount, 0);
+  assert.equal(x.receipt.money.total_paid, 4900);
+  assert.equal(x.receipt.money.amount_in_words, 'forty-nine birr and zero cent');
+  assert.equal(x.receipt.payment.reason, 'Send Money to Registered Customer');
+  assert.equal(x.receipt.payment.channel, 'API/App');
+  assert.equal(x.receipt.payment.mode, 'telebirr');
+});
+
+test('totals check catches a misaligned or altered amount', () => {
+  assert.equal(extractReceipt(realistic(), NO).parse.totals_consistent, true);
+  assert.equal(extractReceipt(realistic({ total: '60 Birr' }), NO).parse.totals_consistent, false);
+});
+
+test('date: day-month-year, local time, invalid dates rejected', () => {
+  assert.equal(parseReceiptDate('27-01-2026 13:13:44'), '2026-01-27T13:13:44+03:00');
+  assert.equal(parseReceiptDate('03-11-2026 18:20:33'), '2026-11-03T18:20:33+03:00');
+  assert.equal(parseReceiptDate('31-02-2026 10:00:00'), null);
+  assert.equal(parseReceiptDate('13-13-2026 10:00:00'), null);
+  assert.equal(parseReceiptDate('garbage'), null);
+});
+
+test('optional freshness check', () => {
+  const x = extractReceipt(realistic(), NO);
+  const at = Date.parse('2026-01-27T13:43:44+03:00'); // 30 minutes after the receipt
+  const fresh = (max) => checkExpectations(x, expect({ amount_santim: 4800, receiver: 'Test Receiver', max_age_minutes: max }), at).find((c) => c.name === 'fresh');
+  assert.equal(fresh(60).result, 'passed');
+  assert.equal(fresh(10).result, 'failed');
+  assert.equal(fresh(10).reason, 'receipt.too_old');
+  assert.equal(fresh(undefined).result, 'not_evaluated');
+});
+
+test('a value that contains label words is not mistaken for a label', () => {
+  // 'TEST RECEIVER NAME' (the realistic fixture's receiver) contains "receiver name".
+  const html = '<div>Credited Party name</div><div>Girma Service Fee Receiver Name</div><div>Receipt No.</div><div>' + NO + '</div>';
+  const x = extractReceipt(html, NO);
+  assert.equal(x.receipt.receiver.name, 'Girma Service Fee Receiver Name');
+  assert.equal(x.receipt.money.service_fee, null);
 });
