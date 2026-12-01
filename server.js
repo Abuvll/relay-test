@@ -1,17 +1,15 @@
-// Reachability test + receipt verification prototype for an Ethiopian egress IP.
+// Reachability test + Telebirr receipt extraction prototype for an Ethiopian egress IP.
 // Not an open proxy: https only, fixed host allowlist, no redirects followed,
-// token required, rate limited. Personal data is never returned: names are masked,
-// payer details are dropped, and receipt numbers are masked in every response.
+// token required, rate limited. /receipt returns the full details of the receipt
+// you ask for, to the holder of TEST_TOKEN.
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   RECEIPT_HOST,
   normaliseReceiptNo,
-  htmlToTokens,
-  parseTokens,
-  maskTokensForInspect,
   shapeFingerprint,
-  evaluateReceipt,
+  extractReceipt,
+  checkExpectations,
   finalise,
 } from './receipt.js';
 
@@ -89,7 +87,7 @@ async function probe(rawUrl) {
     const res = await fetch(u, {
       redirect: 'manual',
       signal: AbortSignal.timeout(TIMEOUT_MS),
-      headers: { 'user-agent': 'relay-reachability-test/0.2', accept: '*/*' },
+      headers: { 'user-agent': 'relay-reachability-test/0.3', accept: '*/*' },
     });
     const { text, bytes } = await readCapped(res);
     out.reachable = true;
@@ -131,7 +129,7 @@ async function fetchReceipt(no) {
     const res = await fetch(`https://${RECEIPT_HOST}/receipt/${encodeURIComponent(no)}`, {
       redirect: 'manual',
       signal: AbortSignal.timeout(15_000),
-      headers: { 'user-agent': 'relay-reachability-test/0.2', accept: 'text/html,*/*' },
+      headers: { 'user-agent': 'relay-reachability-test/0.3', accept: 'text/html,*/*' },
     });
     const { text, bytes } = await readCapped(res, RECEIPT_MAX_BYTES);
     return { http_status: res.status, html: text, bytes, ms: Date.now() - started };
@@ -156,6 +154,46 @@ function sourceBlock(r) {
   };
 }
 
+async function handleReceipt(body) {
+  const no = normaliseReceiptNo(body.receipt);
+  if (!no) return [400, { error: 'invalid_receipt' }];
+
+  const base = {
+    id: 'rcp_' + randomBytes(5).toString('hex'),
+    checked_at: new Date().toISOString(),
+    trust_tier: 'B',
+    provider_maturity: 'experimental',
+  };
+  const r = await fetchReceipt(no);
+  if (r.error) {
+    return [502, { ...base, status: 'failed', reason_codes: ['provider.unreachable:' + r.error], source: sourceBlock(r) }];
+  }
+  if (r.http_status === 404 || r.http_status === 410) {
+    return [200, { ...base, status: 'completed', receipt_found: false, reason_codes: ['receipt.not_found'], source: sourceBlock(r) }];
+  }
+  if (r.http_status !== 200) {
+    return [502, { ...base, status: 'failed', reason_codes: ['provider.http_' + r.http_status], source: sourceBlock(r) }];
+  }
+
+  const x = extractReceipt(r.html, no);
+  return [
+    200,
+    {
+      ...base,
+      status: 'completed',
+      receipt_found: x.receipt_found,
+      reason_codes: x.reason_codes,
+      receipt: x.receipt,
+      parse: x.parse,
+      fields_raw: x.fields_raw,
+      source: sourceBlock(r),
+      // Everything the page contained, in order. Lets us fix the parser when a field is null.
+      raw_text: x.tokens.slice(0, 300).map((t) => t.slice(0, 200)),
+    },
+  ];
+}
+
+// Optional: extract, then compare with an expectation. Not on the test page.
 async function handleVerify(body) {
   const no = normaliseReceiptNo(body.receipt);
   if (!no) return [400, { error: 'invalid_receipt' }];
@@ -168,10 +206,9 @@ async function handleVerify(body) {
   if (!receiver && !account) {
     return [400, { error: 'expectation_incomplete', hint: 'Give the expected receiver name and/or account.' }];
   }
-  const tolerance = Math.max(0, Number(body.tolerance) || 0);
   const expect = {
     amount_santim: Math.round(amount * 100),
-    tolerance_santim: Math.round(tolerance * 100),
+    tolerance_santim: Math.round(Math.max(0, Number(body.tolerance) || 0) * 100),
     receiver,
     account,
   };
@@ -183,14 +220,7 @@ async function handleVerify(body) {
     dry_run: !claim,
     trust_tier: 'B',
     provider_maturity: 'experimental',
-    expectation: {
-      amount_santim: expect.amount_santim,
-      tolerance_santim: expect.tolerance_santim,
-      receiver_provided: Boolean(receiver),
-      account_provided: Boolean(account),
-    },
   };
-
   const r = await fetchReceipt(no);
   if (r.error) {
     return [502, { ...base, status: 'failed', verdict: null, reason_codes: ['provider.unreachable:' + r.error], source: sourceBlock(r) }];
@@ -213,16 +243,16 @@ async function handleVerify(body) {
     return [502, { ...base, status: 'failed', verdict: null, reason_codes: ['provider.http_' + r.http_status], source: sourceBlock(r) }];
   }
 
-  const { checks, receipt, parse } = evaluateReceipt(r.html, no, expect);
+  const x = extractReceipt(r.html, no);
+  const checks = checkExpectations(x, expect);
 
   const key = createHash('sha256').update(no.toUpperCase()).digest('hex');
-  if (checks[0].result !== 'passed') {
-    checks.splice(checks.length - 2, 0, { name: 'unique_claim', result: 'not_evaluated', reason: 'skipped' });
-  } else if (claims.has(key)) {
-    checks.splice(checks.length - 2, 0, { name: 'unique_claim', result: 'failed', reason: 'expect.already_claimed' });
-  } else {
-    checks.splice(checks.length - 2, 0, { name: 'unique_claim', result: 'passed' });
-  }
+  const claimCheck = !x.receipt_found
+    ? { name: 'unique_claim', result: 'not_evaluated', reason: 'skipped' }
+    : claims.has(key)
+      ? { name: 'unique_claim', result: 'failed', reason: 'expect.already_claimed' }
+      : { name: 'unique_claim', result: 'passed' };
+  checks.splice(checks.length - 2, 0, claimCheck);
 
   const { verdict, reason_codes } = finalise(checks);
   let claimed = false;
@@ -230,26 +260,9 @@ async function handleVerify(body) {
     claims.set(key, new Date().toISOString());
     claimed = true;
   }
-
-  return [200, { ...base, status: 'completed', verdict, reason_codes, claimed, checks, receipt, parse, source: sourceBlock(r) }];
-}
-
-async function handleInspect(body) {
-  const no = normaliseReceiptNo(body.receipt);
-  if (!no) return [400, { error: 'invalid_receipt' }];
-  const r = await fetchReceipt(no);
-  if (r.error) return [502, { status: 'failed', reason_codes: ['provider.unreachable:' + r.error] }];
-  if (r.http_status !== 200) return [200, { status: 'completed', source: sourceBlock(r), tokens_masked: [] }];
-  const tokens = htmlToTokens(r.html);
   return [
     200,
-    {
-      status: 'completed',
-      source: sourceBlock(r),
-      token_count: tokens.length,
-      parsed_keys: Object.keys(parseTokens(tokens)),
-      tokens_masked: maskTokensForInspect(tokens),
-    },
+    { ...base, status: 'completed', verdict, reason_codes, claimed, checks, receipt: x.receipt, parse: x.parse, source: sourceBlock(r) },
   ];
 }
 
@@ -280,8 +293,6 @@ const PAGE = `<!doctype html>
 <style>
 body{font-family:system-ui,sans-serif;margin:16px;max-width:720px}
 input,button{font-size:16px;padding:10px;margin:4px 0;width:100%;box-sizing:border-box}
-input[type=checkbox]{width:auto;margin-right:8px}
-label{display:block;margin:8px 0}
 pre{background:#f2f2f2;padding:10px;overflow-x:auto;white-space:pre-wrap;word-break:break-word}
 @media (prefers-color-scheme: dark){body{background:#111;color:#eee}pre{background:#222}input{background:#222;color:#eee}}
 </style></head><body>
@@ -290,15 +301,9 @@ pre{background:#f2f2f2;padding:10px;overflow-x:auto;white-space:pre-wrap;word-br
 <button id="run">Check all provider hosts</button>
 <input id="url" type="url" placeholder="One URL on an allowed host">
 <button id="one">Check one URL</button>
-<h3>Verify a Telebirr receipt</h3>
+<h3>Telebirr receipt details</h3>
 <input id="rno" placeholder="Receipt number or link" autocomplete="off">
-<input id="amt" inputmode="decimal" placeholder="Expected amount (birr)">
-<input id="rcv" placeholder="Expected receiver name" autocomplete="off">
-<input id="acc" inputmode="numeric" placeholder="Expected receiver phone or account (optional)" autocomplete="off">
-<label><input id="claim" type="checkbox">Claim receipt if confirmed (blocks reuse)</label>
-<button id="verify">Verify</button>
-<button id="inspect">Inspect layout (values masked)</button>
-<button id="reset">Reset claims</button>
+<button id="get">Get receipt details</button>
 <button id="copy">Copy output</button>
 <pre id="out">Results appear here.</pre>
 <script>
@@ -319,14 +324,9 @@ async function call(path, method, body) {
     out.textContent = 'Request failed: ' + e.message;
   }
 }
-function receiptBody() {
-  return { receipt: el('rno').value, amount: el('amt').value, receiver: el('rcv').value, account: el('acc').value, claim: el('claim').checked };
-}
 el('run').onclick = function () { call('/run', 'GET'); };
 el('one').onclick = function () { call('/fetch?url=' + encodeURIComponent(el('url').value), 'GET'); };
-el('verify').onclick = function () { call('/verify', 'POST', receiptBody()); };
-el('inspect').onclick = function () { call('/inspect', 'POST', { receipt: el('rno').value }); };
-el('reset').onclick = function () { call('/reset', 'POST', {}); };
+el('get').onclick = function () { call('/receipt', 'POST', { receipt: el('rno').value }); };
 el('copy').onclick = function () {
   navigator.clipboard.writeText(out.textContent).then(function () { el('copy').textContent = 'Copied'; });
 };
@@ -369,8 +369,8 @@ const server = http.createServer(async (req, res) => {
         const [status, payload] = await handleVerify(await readJson(req));
         return send(res, status, payload);
       }
-      case 'POST /inspect': {
-        const [status, payload] = await handleInspect(await readJson(req));
+      case 'POST /receipt': {
+        const [status, payload] = await handleReceipt(await readJson(req));
         return send(res, status, payload);
       }
       case 'POST /reset': {

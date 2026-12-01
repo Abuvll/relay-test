@@ -8,8 +8,8 @@ import {
   normaliseReceiptNo,
   htmlToTokens,
   parseTokens,
-  maskTokensForInspect,
-  evaluateReceipt,
+  extractReceipt,
+  checkExpectations,
   finalise,
   parseAmountSantim,
   matchName,
@@ -17,28 +17,28 @@ import {
 } from './receipt.js';
 
 const NO = 'TESTRCPT01';
-const expect = (over = {}) => ({
-  amount_santim: 10000,
-  tolerance_santim: 0,
-  receiver: 'Almaz Tadesse',
-  account: '',
-  ...over,
-});
+const expect = (over = {}) => ({ amount_santim: 10000, tolerance_santim: 0, receiver: 'Almaz Tadesse', account: '', ...over });
+const run = (html, ex = expect()) => {
+  const x = extractReceipt(html, NO);
+  return { x, f: finalise(checkExpectations(x, ex)) };
+};
 
 // Layout A: label cell, then value cell. Bilingual labels.
 const pairs = (o = {}) => `<html><body><table>
 <tr><td>የከፋይ ስም/Payer Name</td><td>Test Payer</td></tr>
 <tr><td>Payer telebirr no.</td><td>2519****11</td></tr>
+<tr><td>Payer account type</td><td>Personal</td></tr>
 <tr><td>Credited Party name</td><td>${o.name ?? 'ALMAZ TADESSE'}</td></tr>
 <tr><td>Credited party account no</td><td>2519****21</td></tr>
 <tr><td>transaction status</td><td>${o.status ?? 'Completed'}</td></tr>
 <tr><td>Receipt No.</td><td>${o.no ?? NO}</td></tr>
 <tr><td>Payment date</td><td>11-09-2025 14:03:12</td></tr>
 <tr><td>Settled Amount</td><td>${o.amount ?? '100.00 Birr'}</td></tr>
-<tr><td>Total Paid Amount</td><td>100.00 Birr</td></tr>
+<tr><td>Service fee</td><td>1.00 Birr</td></tr>
+<tr><td>Total Paid Amount</td><td>101.00 Birr</td></tr>
 </table></body></html>`;
 
-// Layout B: header row of labels, then a row of values.
+// Layout B: header row of labels, then a row of values, plus inline labels.
 const headers = `<html><body><table>
 <tr><td>Invoice No.</td><td>Payment date</td><td>Settled Amount</td></tr>
 <tr><td>${NO}</td><td>11-09-2025 14:03:12</td><td>1,100.50 Birr</td></tr>
@@ -61,84 +61,77 @@ test('receipt number and link handling', () => {
   assert.equal(normaliseReceiptNo(''), null);
 });
 
-test('layout A (label, value pairs) is confirmed', () => {
-  const r = evaluateReceipt(pairs(), NO, expect());
-  assert.equal(r.parse.fields_missing.length, 0);
-  assert.equal(r.checks.find((c) => c.name === 'amount_match').result, 'passed');
-  assert.equal(finalise(r.checks).verdict, 'confirmed');
-  assert.equal(r.receipt.money.settled_amount, 10000);
-  assert.equal(r.receipt.receiver.name_masked, 'A*** T***');
+test('layout A: every detail is extracted in full, unmasked', () => {
+  const { x } = run(pairs());
+  assert.equal(x.receipt_found, true);
+  assert.equal(x.parse.fields_missing.length, 0);
+  assert.equal(x.receipt.reference, NO);
+  assert.equal(x.receipt.status.state, 'completed');
+  assert.equal(x.receipt.payer.name, 'Test Payer');
+  assert.equal(x.receipt.payer.telebirr_no, '2519****11');
+  assert.equal(x.receipt.payer.account_type, 'Personal');
+  assert.equal(x.receipt.receiver.name, 'ALMAZ TADESSE');
+  assert.equal(x.receipt.receiver.account_no, '2519****21');
+  assert.equal(x.receipt.money.settled_amount, 10000);
+  assert.equal(x.receipt.money.service_fee, 100);
+  assert.equal(x.receipt.money.total_paid, 10100);
+  assert.equal(x.receipt.occurred_at_raw, '11-09-2025 14:03:12');
 });
 
-test('layout B (header row, value row, inline labels) is parsed', () => {
-  const r = evaluateReceipt(headers, NO, expect({ amount_santim: 110050 }));
-  assert.equal(finalise(r.checks).verdict, 'confirmed');
-  assert.equal(r.receipt.money.total_paid, 110050);
+test('layout B: header row, value row and inline labels', () => {
+  const { x } = run(headers);
+  assert.equal(x.receipt.reference, NO);
+  assert.equal(x.receipt.money.settled_amount, 110050);
+  assert.equal(x.receipt.money.total_paid, 110050);
+  assert.equal(x.receipt.receiver.name, 'ALMAZ TADESSE');
+  assert.equal(x.receipt.status.state, 'completed');
 });
 
-test('wrong amount is not confirmed', () => {
-  const r = evaluateReceipt(pairs({ amount: '90.00 Birr' }), NO, expect());
-  assert.equal(finalise(r.checks).verdict, 'not_confirmed');
-  assert.deepEqual(finalise(r.checks).reason_codes, ['amount.mismatch']);
+test('alternative receiver wording is understood', () => {
+  const html = '<table><tr><td>Receiver Name</td><td>ALMAZ T</td></tr><tr><td>Receipt No.</td><td>TESTRCPT01</td></tr></table>';
+  assert.equal(extractReceipt(html, NO).receipt.receiver.name, 'ALMAZ T');
 });
 
-test('amount tolerance is respected', () => {
-  const r = evaluateReceipt(pairs({ amount: '99.50 Birr' }), NO, expect({ tolerance_santim: 100 }));
-  assert.equal(finalise(r.checks).verdict, 'confirmed');
+test('raw tokens are returned in page order', () => {
+  const { x } = run(pairs());
+  assert.equal(x.tokens[1], 'Test Payer');
+  assert.ok(x.tokens.includes('ALMAZ TADESSE'));
 });
 
-test('non-completed status is not confirmed', () => {
-  const r = evaluateReceipt(pairs({ status: 'Failed' }), NO, expect());
-  assert.deepEqual(finalise(r.checks).reason_codes, ['status.not_completed']);
+test('a 200 page for an unknown number is not found and says unreadable', () => {
+  const { x } = run(unknown);
+  assert.equal(x.receipt_found, false);
+  assert.deepEqual(x.reason_codes, ['receipt.unreadable']);
 });
 
-test('wrong receiver is not confirmed', () => {
-  const r = evaluateReceipt(pairs({ name: 'SOMEONE ELSE' }), NO, expect());
-  assert.deepEqual(finalise(r.checks).reason_codes, ['receiver.mismatch']);
+test('a receipt for a different number is rejected', () => {
+  const { x } = run(pairs({ no: 'OTHERNUM99' }));
+  assert.equal(x.receipt_found, false);
+  assert.deepEqual(x.reason_codes, ['receipt.reference_mismatch']);
 });
 
-test('masked receiver name matches by prefix', () => {
+test('optional expectations: confirmed', () => {
+  assert.equal(run(pairs()).f.verdict, 'confirmed');
+});
+
+test('optional expectations: wrong amount, status, receiver', () => {
+  assert.deepEqual(run(pairs({ amount: '90.00 Birr' })).f.reason_codes, ['amount.mismatch']);
+  assert.deepEqual(run(pairs({ status: 'Failed' })).f.reason_codes, ['status.not_completed']);
+  assert.deepEqual(run(pairs({ name: 'SOMEONE ELSE' })).f.reason_codes, ['receiver.mismatch']);
+});
+
+test('optional expectations: tolerance', () => {
+  assert.equal(run(pairs({ amount: '99.50 Birr' }), expect({ tolerance_santim: 100 })).f.verdict, 'confirmed');
+});
+
+test('name and account matching', () => {
   assert.equal(matchName('Almaz Tadesse', 'Almaz T*****'), 'passed');
   assert.equal(matchName('Almaz Tadesse', 'Almaz'), 'review');
   assert.equal(matchName('Almaz', 'Almaz Tadesse'), 'review');
   assert.equal(matchName('Almaz Tadesse', 'Bekele Girma'), 'failed');
-});
-
-test('account tail matching', () => {
   assert.equal(matchAccount('0911234521', '2519****21'), 'review');
   assert.equal(matchAccount('0911234521', '2519****99'), 'failed');
   assert.equal(matchAccount('0911234521', '251911234521'), 'passed');
-});
-
-test('a 200 page for an unknown number is not confirmed and says unreadable', () => {
-  const r = evaluateReceipt(unknown, NO, expect());
-  const f = finalise(r.checks);
-  assert.equal(f.verdict, 'not_confirmed');
-  assert.deepEqual(f.reason_codes, ['receipt.unreadable']);
-});
-
-test('a receipt for a different number is rejected', () => {
-  const r = evaluateReceipt(pairs({ no: 'OTHERNUM99' }), NO, expect());
-  assert.deepEqual(finalise(r.checks).reason_codes, ['receipt.reference_mismatch']);
-});
-
-test('inspect output keeps labels and hides every value', () => {
-  const masked = maskTokensForInspect(htmlToTokens(pairs())).join('\n');
-  assert.match(masked, /Credited Party name/);
-  assert.match(masked, /Completed/);
-  for (const secret of ['ALMAZ', 'TADESSE', 'Test Payer', '2519', TESTSAFE(), '11-09-2025']) {
-    assert.ok(!masked.includes(secret), 'leaked: ' + secret);
-  }
-  assert.ok(!/\d/.test(masked.replace(/#/g, '')), 'digits leaked');
-});
-function TESTSAFE() {
-  return 'TESTRCPT01';
-}
-
-test('inline "Label: value" is masked too', () => {
-  const masked = maskTokensForInspect(htmlToTokens('<p>Credited Party name: ALMAZ TADESSE</p>')).join('\n');
-  assert.ok(!masked.includes('ALMAZ'));
-  assert.match(masked, /Credited Party name:/);
 });
 
 test('amount parsing', () => {
@@ -148,8 +141,8 @@ test('amount parsing', () => {
   assert.equal(parseAmountSantim('n/a'), null);
 });
 
-test('parseTokens survives empty and odd input', () => {
+test('parser survives empty and odd input', () => {
   assert.deepEqual(parseTokens([]), {});
   assert.deepEqual(parseTokens(htmlToTokens('')), {});
-  assert.doesNotThrow(() => parseTokens(htmlToTokens('<<<>>>&#99999999999;&bogus;')));
+  assert.doesNotThrow(() => extractReceipt('<<<>>>&#99999999999;&bogus;', NO));
 });

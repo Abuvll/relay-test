@@ -1,7 +1,7 @@
-// Parse a Telebirr receipt page and evaluate it against what the merchant expected.
+// Extract the full details from a Telebirr receipt page.
 // Pure functions only (no network), so they can be tested without internet.
-// The parser is label-driven and tolerant, but it was written WITHOUT seeing the real
-// page's HTML. Use the app's "Inspect layout" button to check it against reality.
+// The parser is label-driven and tolerant. If a field comes back null, look at
+// raw_text in the /receipt response: it shows exactly what the page contained.
 import { createHash } from 'node:crypto';
 
 export const RECEIPT_HOST = 'transactioninfo.ethiotelecom.et';
@@ -62,15 +62,16 @@ export function shapeFingerprint(html) {
 // ---------- labels ----------
 // Order matters: more specific patterns first. Bilingual labels such as
 // "<Amharic>/Payer Name" still match because we search inside the token.
+const NO = '(?:no\\b|number)';
 const LABELS = [
   ['payer_name', /payer\s*name/i],
-  ['payer_telebirr_no', /payer\s*tele\s*birr\s*(?:no\b|number)/i],
+  ['payer_telebirr_no', new RegExp('payer\\s*tele\\s*birr\\s*' + NO, 'i')],
   ['payer_account_type', /payer\s*account\s*type/i],
-  ['credited_party_name', /credited\s*party\s*name/i],
-  ['credited_party_account_no', /credited\s*party\s*account\s*(?:no\b|number)/i],
+  ['credited_party_name', /credited\s*party\s*name|credited\s*name|(?:receiver|recipient|beneficiary)\s*name/i],
+  ['credited_party_account_no', new RegExp('credited\\s*party\\s*account\\s*' + NO + '|(?:receiver|recipient|beneficiary)\\s*(?:account|phone|tele\\s*birr)\\s*' + NO, 'i')],
   ['transaction_status', /transaction\s*status/i],
   ['transaction_type', /transaction\s*type/i],
-  ['receipt_no', /(?:receipt|invoice)\s*(?:no\b|number)/i],
+  ['receipt_no', new RegExp('(?:receipt|invoice)\\s*' + NO, 'i')],
   ['payment_date', /payment\s*date/i],
   ['settled_amount', /settled\s*amount/i],
   ['discount_amount', /discount\s*amount/i],
@@ -94,9 +95,7 @@ function splitLabel(token) {
     // A value counts as inline only when the label is followed by an explicit colon.
     const after = token.slice(m.index + m[0].length);
     const cm = after.match(/^[\s.]*:\s*(.*)$/);
-    const inline = cm ? cm[1].trim() : '';
-    const head = cm ? token.slice(0, token.length - cm[1].length).trimEnd() : token;
-    return { key, inline, head };
+    return { key, inline: cm ? cm[1].trim() : '' };
   }
   return null;
 }
@@ -138,51 +137,7 @@ export function parseTokens(tokens) {
   return found;
 }
 
-// ---------- masking (so nothing personal leaves the server) ----------
-const SAFE_WORDS = /^(completed|successful|success|failed|pending|reversed|birr|etb)$/i;
-
-export function maskValue(s) {
-  return String(s).replace(/\p{L}|\p{N}/gu, (ch) => {
-    if (/\p{N}/u.test(ch)) return '#';
-    return ch !== ch.toLowerCase() && ch === ch.toUpperCase() ? 'X' : 'x';
-  });
-}
-
-export function maskTokensForInspect(tokens, max = 150) {
-  return tokens.slice(0, max).map((t) => {
-    const s = t.length > 90 ? t.slice(0, 90) : t;
-    const l = splitLabel(s);
-    if (l) return l.inline ? l.head + ' ' + maskValue(l.inline) : s;
-    return SAFE_WORDS.test(s) ? s : maskValue(s);
-  });
-}
-
-export function maskName(name) {
-  if (!name) return null;
-  return String(name)
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((p) => (p.match(/\p{L}/u)?.[0] ?? '*') + '***')
-    .join(' ');
-}
-
-export function maskRef(ref) {
-  const s = String(ref);
-  return s.length <= 4 ? '****' : s.slice(0, 2) + '*'.repeat(s.length - 3) + s.slice(-1);
-}
-
-function maskAccount(acc) {
-  const t = trailingDigits(acc);
-  return t ? '****' + t.slice(-2) : null;
-}
-
-function safeShow(value, re) {
-  if (value == null) return null;
-  const s = String(value).slice(0, 40);
-  return re.test(s) ? s : maskValue(s);
-}
-
-// ---------- matching ----------
+// ---------- number and name helpers ----------
 export function parseAmountSantim(s) {
   if (s == null) return null;
   const m = String(s).replace(/\s/g, '').match(/-?\d[\d,]*(?:\.\d+)?/);
@@ -234,36 +189,82 @@ export function matchAccount(expected, actual) {
   return t >= 4 ? 'passed' : 'review';
 }
 
-// ---------- evaluation ----------
+// ---------- extraction: the product's core output ----------
 const REQUIRED_FIELDS = ['receipt_no', 'transaction_status', 'settled_amount', 'credited_party_name', 'payment_date'];
 
-export function evaluateReceipt(html, no, expect) {
+export function extractReceipt(html, no) {
   const tokens = htmlToTokens(html);
-  const found = parseTokens(tokens);
+  const f = parseTokens(tokens);
   const eqi = (a, b) => String(a).toUpperCase() === String(b).toUpperCase();
+  const receiptFound = Boolean((f.receipt_no && eqi(f.receipt_no, no)) || tokens.some((t) => eqi(t, no)));
+  const money = (k) => parseAmountSantim(f[k]);
+  const statusRaw = f.transaction_status ?? null;
+  const state = statusRaw ? (/^(completed|success)/i.test(statusRaw) ? 'completed' : 'other') : 'unknown';
 
-  const parse = {
-    fields_found: REQUIRED_FIELDS.filter((k) => found[k] !== undefined),
-    fields_missing: REQUIRED_FIELDS.filter((k) => found[k] === undefined),
+  return {
+    receipt_found: receiptFound,
+    reason_codes: receiptFound ? [] : [f.receipt_no ? 'receipt.reference_mismatch' : 'receipt.unreadable'],
+    receipt: {
+      provider: 'telebirr',
+      format: 'telebirr-html',
+      reference: f.receipt_no ?? null,
+      status: { state, raw: statusRaw },
+      transaction_type: f.transaction_type ?? null,
+      money: {
+        settled_amount: money('settled_amount'),
+        discount_amount: money('discount_amount'),
+        service_fee: money('service_fee'),
+        service_fee_vat: money('service_fee_vat'),
+        stamp_duty: money('stamp_duty'),
+        total_paid: money('total_paid_amount'),
+        amount_in_words: f.amount_in_words ?? null,
+        currency: 'ETB',
+        unit: 'santim',
+      },
+      payer: {
+        name: f.payer_name ?? null,
+        telebirr_no: f.payer_telebirr_no ?? null,
+        account_type: f.payer_account_type ?? null,
+      },
+      receiver: {
+        name: f.credited_party_name ?? null,
+        account_no: f.credited_party_account_no ?? null,
+        bank_account_number: f.bank_account_number ?? null,
+      },
+      payment: {
+        mode: f.payment_mode ?? null,
+        reason: f.payment_reason ?? null,
+        channel: f.payment_channel ?? null,
+      },
+      occurred_at_raw: f.payment_date ?? null,
+    },
+    fields_raw: f,
+    parse: {
+      fields_found: REQUIRED_FIELDS.filter((k) => f[k] !== undefined),
+      fields_missing: REQUIRED_FIELDS.filter((k) => f[k] === undefined),
+    },
+    tokens,
   };
+}
 
+// ---------- optional: compare an extracted receipt with an expectation ----------
+export function checkExpectations(x, expect) {
+  const r = x.receipt;
   const checks = [];
   const add = (name, result, reason, extra = {}) =>
     checks.push({ name, result, ...(reason ? { reason } : {}), ...extra });
 
-  const referenceOk = (found.receipt_no && eqi(found.receipt_no, no)) || tokens.some((t) => eqi(t, no));
-  if (!referenceOk) {
-    add('receipt_exists', 'failed', found.receipt_no ? 'receipt.reference_mismatch' : 'receipt.unreadable');
+  if (!x.receipt_found) {
+    add('receipt_exists', 'failed', x.reason_codes[0]);
     for (const n of ['status_completed', 'amount_match', 'receiver_match']) add(n, 'not_evaluated', 'skipped');
   } else {
     add('receipt_exists', 'passed');
 
-    const status = found.transaction_status;
-    if (!status) add('status_completed', 'failed', 'receipt.unreadable');
-    else if (/^(completed|success)/i.test(status)) add('status_completed', 'passed');
+    if (!r.status.raw) add('status_completed', 'failed', 'receipt.unreadable');
+    else if (r.status.state === 'completed') add('status_completed', 'passed');
     else add('status_completed', 'failed', 'status.not_completed');
 
-    const actual = parseAmountSantim(found.settled_amount);
+    const actual = r.money.settled_amount;
     if (actual == null) add('amount_match', 'failed', 'receipt.unreadable', { expected: expect.amount_santim, actual: null });
     else {
       const ok = Math.abs(actual - expect.amount_santim) <= expect.tolerance_santim;
@@ -274,8 +275,8 @@ export function evaluateReceipt(html, no, expect) {
     }
 
     const parts = [];
-    if (expect.receiver) parts.push(found.credited_party_name ? matchName(expect.receiver, found.credited_party_name) : 'unreadable');
-    if (expect.account) parts.push(found.credited_party_account_no ? matchAccount(expect.account, found.credited_party_account_no) : 'unreadable');
+    if (expect.receiver) parts.push(r.receiver.name ? matchName(expect.receiver, r.receiver.name) : 'unreadable');
+    if (expect.account) parts.push(r.receiver.account_no ? matchAccount(expect.account, r.receiver.account_no) : 'unreadable');
     if (parts.includes('unreadable')) add('receiver_match', 'failed', 'receipt.unreadable');
     else if (parts.includes('failed')) add('receiver_match', 'failed', 'receiver.mismatch');
     else if (parts.includes('review')) add('receiver_match', 'review', 'receiver.review');
@@ -283,34 +284,10 @@ export function evaluateReceipt(html, no, expect) {
   }
   add('fresh', 'not_evaluated', 'date_format_unconfirmed');
   add('not_reversed', 'not_evaluated');
-
-  const state = found.transaction_status
-    ? /^(completed|success)/i.test(found.transaction_status)
-      ? 'completed'
-      : 'other'
-    : 'unknown';
-  const receipt = {
-    provider: 'telebirr',
-    format: 'telebirr-html',
-    reference: maskRef(no),
-    status: { state, raw: safeShow(found.transaction_status, SAFE_WORDS) },
-    money: {
-      settled_amount: parseAmountSantim(found.settled_amount),
-      total_paid: parseAmountSantim(found.total_paid_amount),
-      currency: 'ETB',
-      unit: 'santim',
-    },
-    receiver: {
-      name_masked: maskName(found.credited_party_name),
-      account_masked: maskAccount(found.credited_party_account_no),
-    },
-    occurred_at_raw: safeShow(found.payment_date, /^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}[\d\s:APMapm.]*$/),
-  };
-
-  return { checks, receipt, parse };
+  return checks;
 }
 
-// Confirmed only if every requested check passed. Skipped checks do not block.
+// Confirmed only if every evaluated check passed. Skipped checks do not block.
 export function finalise(checks) {
   const reasons = [...new Set(checks.filter((c) => c.reason && c.result !== 'not_evaluated' && c.result !== 'passed').map((c) => c.reason))];
   let verdict = 'confirmed';

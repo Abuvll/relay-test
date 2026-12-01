@@ -1,9 +1,9 @@
-# Relay test (v0.2)
+# Relay test (v0.3)
 
 A throwaway app with two jobs:
 
 1. **Reachability:** which provider receipt hosts answer from this network, and what public IP they see.
-2. **Verification prototype:** fetch a Telebirr receipt, read it, compare it with what you expected, and stop the same receipt being used twice.
+2. **Telebirr extraction:** give it a receipt number, get back every detail on the receipt as JSON.
 
 Use it on AletCloud's free app plan before paying for a server. It is a test tool, not the production relay.
 
@@ -13,10 +13,8 @@ Download the five files, then:
 
 ```
 cd ~/relay-test
-cp -f ~/storage/downloads/server.js ~/storage/downloads/receipt.js ~/storage/downloads/receipt.test.js ~/storage/downloads/package.json ~/storage/downloads/README.md .
-git add .
-git commit -m "Add receipt verification prototype"
-git push
+cp -f ~/storage/downloads/{server.js,receipt.js,receipt.test.js,package.json,README.md} .
+git add . && git commit -m "Full receipt extraction" && git push
 ```
 
 Then redeploy the app in AletCloud. `TEST_TOKEN` stays as it is.
@@ -25,36 +23,25 @@ Then redeploy the app in AletCloud. `TEST_TOKEN` stays as it is.
 
 Enter the token every time you reload. The page does not remember it.
 
-**Verify a Telebirr receipt**
-- Receipt number (or the full receipt link), expected amount in birr, and the expected receiver name. A phone or account is optional but helps.
-- Leave "Claim" unticked for a dry run. Tick it to mark the receipt as used when it is confirmed.
-- Use only receipts you are entitled to check, such as your own payments.
+Type a receipt number (or the full receipt link) and tap **Get receipt details**. Use **Copy output** to copy the result.
 
-**Inspect layout (values masked)**
-Fetches the receipt and shows the page's structure: labels as they are, every other value replaced (letters become `x` or `X`, digits become `#`). Send this output back to tune the parser. It contains no names, numbers or amounts.
+## What comes back
 
-**Reset claims** clears the used-receipt list so you can retest the same receipt.
+One JSON object per receipt:
 
-## What a verification checks
-
-| Check | Passes when |
-| --- | --- |
-| receipt_exists | The page shows the receipt number you asked for |
-| status_completed | The transaction status reads completed or success |
-| amount_match | The settled amount equals your amount (optional tolerance) |
-| receiver_match | The receiver name (and phone or account) match. A partial match gives `requires_review` |
-| unique_claim | This receipt has not already been claimed |
-| fresh, not_reversed | Not evaluated yet. The date format is unconfirmed |
-
-The verdict is `confirmed` only if every evaluated check passed. A page with no readable receipt fields is `not_confirmed` with `receipt.unreadable`, even if the provider answered 200. A provider error or timeout gives `status: failed` and no verdict.
+- `receipt`: reference, status, transaction type, money (settled amount, discount, service fee, VAT, stamp duty, total paid, in santim), payer (name, telebirr number, account type), receiver (name, account number), payment mode, reason, channel, and the date exactly as the page shows it.
+- `receipt_found`: `false` with a reason code if the page does not show the receipt number you asked for. A 200 page is not enough on its own.
+- `parse`: which key fields were found and which are missing.
+- `fields_raw`: every label the parser recognised, with the raw value.
+- `raw_text`: everything on the page, in order. If any field is `null`, this shows what the page actually says, so the parser can be fixed.
+- `source`: HTTP status, size, time, and a layout fingerprint that changes if Telebirr changes the page.
 
 ## Limits to know
 
-- **The parser was written without seeing the real page.** Labels come from open-source parsers. If `parse.fields_missing` is not empty, run Inspect layout and send the output.
-- **Claims are in memory.** They are lost when the app restarts or redeploys, and only a hash of the receipt number is kept. A real system needs a database with a unique constraint.
-- **Freshness is not checked yet.** Telebirr's date format (day-month or month-day) needs confirming first.
-- **Personal data:** responses never include payer details. Receiver names, receipt numbers and accounts are masked. The payment date is shown.
-- **Single provider:** only Telebirr verification exists. The other hosts are reachability checks only.
+- **The parser was written without seeing the real page.** The first real run found most fields but not the receiver name. Use `raw_text` to correct it.
+- **The date is returned as written.** Whether it is day-month or month-day is not confirmed yet, so there is no freshness check.
+- **Only Telebirr extraction exists.** The other hosts are reachability checks only.
+- **Optional `/verify` endpoint** (API only, not on the page): extracts, then compares with an expected amount and receiver, and can block a receipt from being used twice. Claims live in memory and reset on restart.
 
 ## Safety limits
 
@@ -63,11 +50,8 @@ The verdict is `confirmed` only if every evaluated check passed. A page with no 
 - At most 30 outbound requests a minute, with timeouts and read caps.
 - Siinqee is excluded on purpose. Its links allow about five views in total.
 - A token is required for everything except the page itself. With no `TEST_TOKEN` set, every check is disabled.
+- The `/receipt` response contains full personal details. Keep the token private, and delete the app when you finish.
 
 ## Tests
 
-`npm test` runs 15 tests on **synthetic** receipts (invented names, guessed layouts). They prove the logic works, not that it matches Telebirr's real page.
-
-## When you finish
-
-Delete the AletCloud app, rotate or remove `TEST_TOKEN`, and run `gh auth logout` in Termux.
+`npm test` runs 13 tests on **synthetic** receipts (invented names, guessed layouts). They prove the logic works, not that it matches Telebirr's real page.
