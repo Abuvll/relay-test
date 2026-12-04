@@ -1,58 +1,95 @@
-# Relay test (v0.4)
+# Relay test (v0.5)
 
-A throwaway app with two jobs:
-
-1. **Reachability:** which provider receipt hosts answer from this network, and what public IP they see.
-2. **Telebirr extraction:** give it a receipt number, get back every detail on the receipt as JSON.
-
-Use it on AletCloud's free app plan before paying for a server. It is a test tool, not the production relay.
+A throwaway app that answers one question: **which providers can we reach from an Ethiopian IP, and does each one's answer match what we expect?** It covers 22 providers. Use it on AletCloud's free app plan before paying for a server. It is a test tool, not the production relay.
 
 ## Update an existing deployment (Termux)
 
-Download the five files, then:
+Download the files, then:
 
 ```
 cd ~/relay-test
-cp -f ~/storage/downloads/{server.js,receipt.js,receipt.test.js,package.json,README.md} .
-git add . && git commit -m "Fix receiver name, add timestamp" && git push
+cp -f ~/storage/downloads/{server.js,receipt.js,common.js,extract.js,providers.js,pdf.js,package.json,README.md,*.test.js} .
+git add . && git commit -m "All providers" && git push
 ```
 
-Then redeploy the app in AletCloud. `TEST_TOKEN` stays as it is.
+Redeploy in AletCloud. `TEST_TOKEN` stays as it is. Optional variables are listed at the end.
 
-## Using the page
+## The three-step compatibility test
 
-Enter the token every time you reload. The page does not remember it.
+Enter the token on the page (it is not remembered).
 
-Type a receipt number (or the full receipt link) and tap **Get receipt details**. Use **Copy output** to copy the result.
+1. **Check all provider hosts.** Which hosts answer at all, and what IP they see.
+2. **Probe all providers.** Sends one made-up reference to each provider and compares the answer with what Cheki's research recorded for an unknown reference (status, content type, text). No receipt needed. Each row says:
+   - `matches Cheki`: the endpoint, headers and not-found shape all behave as expected.
+   - `DIFFERENT`: reachable, but it answers differently. That is the most useful result.
+   - `recorded`: nobody had seen this answer before (Telebirr, M-Pesa, eBirr transactioninfo). The run records it.
+   - not reachable: with the reason (`timeout`, `ENOTFOUND`, `ECONNREFUSED`).
+3. **One receipt.** Pick a provider, paste a real receipt link or number, tap **Get receipt details**. Do this once per provider, and ideally once per transaction type.
 
-## What comes back
+Then tap **Build compatibility report**. It makes a table from this session with outcomes and field names only (no names or numbers), safe to copy and send.
 
-One JSON object per receipt:
+## Providers
 
-- `receipt`: reference, status, transaction type, money (settled amount, discount, service fee, VAT, stamp duty, total paid, in santim), payer (name, telebirr number, account type, tax lines), issuer (Ethio telecom's TIN and VAT lines), receiver (name, account number), payment mode, reason, channel, and the date both as the page shows it (`occurred_at_raw`) and as a timestamp (`occurred_at`).
-- `receipt_found`: `false` with a reason code if the page does not show the receipt number you asked for. A 200 page is not enough on its own.
-- `parse`: which key fields were found and which are missing, and `totals_consistent`, which checks that settled amount + fees + VAT + stamp duty - discount equals the total paid. A `false` means a field was misread or the page changed.
-- `fields_raw`: every label the parser recognised, with the raw value.
-- `raw_text`: everything on the page, in order. If any field is `null`, this shows what the page actually says, so the parser can be fixed.
-- `source`: HTTP status, size, time, and a layout fingerprint that changes if Telebirr changes the page.
+| Provider | You give it | Format | Notes |
+| --- | --- | --- | --- |
+| Telebirr | receipt number or link | HTML | Seen on one real receipt type. |
+| CBE (receipt ID) | `mbreciept.cbe.com.et` link or ID | JSON | Needs the web app's headers (built in). Richer than the PDF, field names unconfirmed. |
+| CBE (FT reference, older) | FT reference + receiving account | PDF | Often down. |
+| Bank of Abyssinia | reference + 5 account digits, or slip link | JSON | |
+| Dashen | FT Ref (16 characters) | HTML | |
+| Awash | SMS share link (port 8225) | HTML | Several layouts. |
+| M-Pesa | transaction number | JSON holding a PDF | Geo-restricted outside Ethiopia. |
+| Zemen | share link | PDF | |
+| CBE Birr | receipt number + payer phone, or full link | PDF | A wrong pair returns an empty page, never an error. |
+| Siinqee | link + tick the confirm box | HTML | A link opens about 5 times in total. One request, never retried, never probed. |
+| eBirr (Nib, Wegagen, Ahadu, KAAFI, Coop) | `receipt.ebirr.com/{bank}/{token}` | HTML | |
+| eBirr transactioninfo | `transactioninfo.ebirr.com/...` link | HTML | Cheki could never reach it. Reaching it from here is a real finding. |
+| Wegagen | share link or 24-character id | JSON | |
+| Bunna | full link (token is after the `#`) | JSON | |
+| ZamZam | link or id | JSON | **Restricted, off by default.** See below. |
+| Abay, Amhara, Berhan, Oromia, Ahadu, Dashen Super App, HuluBeje | full receipt link | any | **Capture only.** No confirmed format, so it reports what came back (status, type, fields, text) rather than a receipt. |
 
-## Limits to know
+## What comes back from a check
 
-- **The parser has now been checked against the real page's structure** (labels and order) from a real run. It has seen one receipt type: "Send Money to Registered Customer". Other types (to a bank, to a merchant, airtime) may use different labels, so check `parse.fields_missing` and `raw_text` on each new type.
-- **Dates are day-month-year, 24-hour.** This was confirmed from a receipt dated 27-01-2026. `occurred_at` assumes East Africa Time (UTC+3), which has no daylight saving.
-- **Phone numbers come masked from Telebirr itself** (for example 2519****0446). The app returns them as the page shows them.
-- **Only Telebirr extraction exists.** The other hosts are reachability checks only.
-- **Optional `/verify` endpoint** (API only, not on the page): extracts, then compares with an expected amount and receiver, optionally checks age with `max_age_minutes`, and can block a receipt from being used twice. Claims live in memory and reset on restart.
+- `outcome`: `receipt_found`, `not_found`, `unreadable` (a page came back but fields are missing), `rejected` (headers or credential refused), `blocked`, `unavailable`, `pdf_received`, `captured`, or `provider_unreachable`.
+- `receipt`: one shape for every provider: reference, status, type, money in santim, payer, receiver, reason, channel, date (`occurred_at_raw` as printed, `occurred_at` as a timestamp, `occurred_at_precision`).
+- `parse`: found and missing core fields, `totals_consistent`, and `notes` for every assumption made (for example `date_assumed_eat`, `date_order_assumed_dmy`).
+- `fields_raw`, `raw_text` or `body_preview`: what the provider actually sent, so a parser can be fixed from evidence.
+- `source`: host, HTTP status, content type, size, time, and a layout fingerprint.
+
+`totals_formula_confirmed` is `true` only for Telebirr. For the others, a `false` in `totals_consistent` may mean our fee formula is wrong, not that the receipt is.
+
+## Things to know before trusting a result
+
+- **Only Telebirr was ever checked against a real receipt.** Every other adapter was ported from Cheki's code and tests. Its tests here use invented data shaped like what Cheki recorded. A pass means the port matches that shape, not that the provider still answers that way. That is what steps 2 and 3 are for.
+- **PDF providers need a PDF reader.** The package lists `unpdf` as optional. If a PDF provider returns `pdf.text_unavailable:unpdf_not_installed`, the platform did not install it. Tick **Include the PDF in the output** and send me the PDF instead. The PDF reader path itself has not been run against a real PDF.
+- **Dates with no offset are taken as East Africa Time and flagged.** Day/month order is declared per provider where known (CBE older: month first; Siinqee: day first). M-Pesa's is assumed day-first and flagged.
+- **Account numbers:** Wegagen's and ZamZam's records carry full account numbers that their receipt pages do not show, so those are masked in the response (Wegagen by its own display rule, ZamZam by keeping the first digit and last 4). Bunna's are masked the same way as ZamZam's when the record is not already masked, which is a precaution, not something checked against Bunna's page. Each of these adds `account_masked_by_relay` to `parse.notes`. Other providers' values are returned as printed, including phone numbers.
+- **Bunna's `FAILURE`** is the same for an unknown token, a malformed one and probably its own errors, so it is reported as `not_found` with a note, not as proof of a fake.
+- The probe's unknown references are made up and harmless. Siinqee is never probed.
+
+## Restricted adapter: ZamZam
+
+ZamZam's endpoint wants a credential taken from the bank's own web app. No credential ships with this relay, and the adapter is off. To test it, set `ENABLE_RESTRICTED=zamzam` and `ZAMZAM_BASIC_AUTH` (`user:password`, or its base64). Decide whether you are comfortable relying on that before you do.
+
+## Optional environment variables
+
+- `TEST_TOKEN` (required): without it every check is disabled.
+- `ENABLE_RESTRICTED`, `ZAMZAM_BASIC_AUTH`: see above.
+- `CBE_APP_ID`, `CBE_APP_VERSION`: override the CBE web app headers if CBE rotates them. A `400 Missing Headers` from CBE shows as `rejected`.
+
+## Other endpoints (API only)
+
+`GET /providers`, `GET /probe-all`, `POST /check` (`{provider, receipt, account?, phone?, include_pdf?, browser_ua?, confirm_limited_views?}`), `POST /receipt` (Telebirr, as in v0.4), and `POST /verify`, which now takes a `provider`: it extracts, compares with an expected amount and receiver (`expected_account` for non-Telebirr), and can block a receipt being used twice. A provider that prints no status gets `status_completed: review` rather than a pass. Claims live in memory and reset on restart. `browser_ua: true` sends a browser User-Agent, to test whether a provider treats scripts differently.
 
 ## Safety limits
 
-- HTTPS only, exact host allowlist, no credentials in URLs, port 443 only. Receipt numbers must be 6 to 20 letters or digits.
-- Redirects are not followed.
-- At most 30 outbound requests a minute, with timeouts and read caps.
-- Siinqee is excluded on purpose. Its links allow about five views in total.
-- A token is required for everything except the page itself. With no `TEST_TOKEN` set, every check is disabled.
-- The `/receipt` response contains full personal details. Keep the token private, and delete the app when you finish.
+- HTTPS only, GET only, no credentials in URLs, redirects not followed.
+- Exact host and port allowlist per provider. A link on any other host or port is refused, including near-miss hostnames.
+- At most 60 outbound requests a minute, with timeouts and read caps.
+- A token is required for everything except the page itself.
+- `/check` returns full receipt details to whoever holds the token. Keep it private, and delete the app when you finish.
 
 ## Tests
 
-`npm test` runs 20 tests. The main fixture reproduces the real page's label text and order with invented names and numbers. Two other layouts are guesses kept as extra coverage.
+`npm test` runs the whole suite offline: the adapters against invented responses, the registry and allowlist, and the real server with the provider hosts stubbed.

@@ -28,7 +28,7 @@ export function normaliseReceiptNo(input) {
 
 // ---------- HTML to text tokens ----------
 const ENT = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
-function decodeEntities(s) {
+export function decodeEntities(s) {
   return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
     if (e[0] === '#') {
       const cp = e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
@@ -308,7 +308,8 @@ export function checkExpectations(x, expect, now = Date.now()) {
   } else {
     add('receipt_exists', 'passed');
 
-    if (!r.status.raw) add('status_completed', 'failed', 'receipt.unreadable');
+    if (!r.status.raw && r.status.printed === false) add('status_completed', 'review', 'status.not_printed');
+    else if (!r.status.raw) add('status_completed', 'failed', 'receipt.unreadable');
     else if (r.status.state === 'completed') add('status_completed', 'passed');
     else add('status_completed', 'failed', 'status.not_completed');
 
